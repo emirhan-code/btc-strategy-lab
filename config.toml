@@ -1,0 +1,63 @@
+# Kripto bot ayarları.
+# Strateji ya da risk ayarını değiştirdikten sonra laboratuvarı tekrar çalıştır.
+
+[genel]
+# "sanal"   : Gerçek Binance fiyatlarıyla, tamamen bilgisayarında hayali işlem. Anahtar gerekmez.
+# "demo"    : Binance Demo Mode. Sahte bakiye, gerçeğe yakın fiyatlar, canlıyla aynı kurallar.
+#             Deneme için önerilen ortam. Anahtar: demo.binance.com
+# "testnet" : Binance test ağı. Fiyatları gerçek piyasadan bağımsız; sadece emir akışını sınamak için.
+# "gercek"  : GERÇEK PARA. Ayrıca gercek_para_onayi = true olmalı.
+mod = "sanal"
+# Hangi strateji çalışsın (ayrıntılar README'de):
+#   "aday0"  : mevcut bot, 4s EMA20/50 + 2.5×ATR iz süren stop
+#   "aday1a" : aday0 + günlük SMA(50) rejim filtresi     "aday1b": aday0 + günlük EMA(150) filtresi
+#   "aday2a" : haftalık 28 günlük momentum, stop yok     "aday2b": aynısı + 3×günlük ATR felaket stop'u
+#   "aday3"  : 9 uzunluklu kırılım topluluğu + %25 oynaklık hedefi
+# Seçmeden önce laboratuvarı çalıştır:  .venv/bin/python laboratuvar.py
+strateji = "aday0"
+sembol = "BTC/USDT"
+zaman_araligi = "4h"
+gercek_para_onayi = false
+
+[strateji]
+# Hızlı EMA yavaş EMA'nın üstündeyse "yükseliş trendi" var sayılır.
+hizli_ema = 20
+yavas_ema = 50
+atr_periyot = 14
+# Stop mesafesi = atr_carpani × ATR (ATR: son mumların ortalama oynaklığı)
+atr_carpani = 2.5
+# Aday 3'te pozisyon kademeleri: 3 → {0, 1/3, 2/3, 1}, 2 → {0, 1/2, 1}. 25 USD civarında 2 kullan.
+aday3_kademe = 3
+
+[risk]
+# Botun kullanabileceği USDT. Hesaptaki toplam bakiye değil, bota ayrılan kısım.
+# Deneme planı: 25-50 USD. Laboratuvar ve deneme aynı tutarla yapılmalı.
+baslangic_sermaye = 50.0
+# Stop çalışırsa sermayenin en fazla bu kadarı kaybedilir (0.01 = %1).
+risk_orani = 0.01
+# Kâr/zarar sonrası hangi sermayeyle devam edilsin:
+#   "bilesik": güncel sermayeyle (kâr edince işlemler büyür, zarar edince küçülür)
+#   "sabit"  : en fazla baslangic_sermaye kadarıyla (kâr kenarda bekler, işlemlere katılmaz)
+sermaye_modu = "bilesik"
+# Tek pozisyon sermayenin en fazla bu kadarı olabilir. Kaldıraç yok.
+max_pozisyon_orani = 0.95
+# Gün içinde (UTC) bu kadar kayıpta o gün yeni işlem açılmaz.
+gunluk_zarar_limiti = 0.03
+# Sermaye zirvesinden bu kadar düşünce yeni işlem açılmaz (sen bakıp karar verene kadar).
+# aday2/aday3'ün normal düşüşleri daha büyük olabilir: laboratuvarın gösterdiği düşüşe göre ayarla.
+max_dusus_limiti = 0.15
+
+[maliyet]
+# Binance standart spot komisyonu %0.1
+komisyon = 0.001
+# Tahmini fiyat kayması (piyasa emrinde beklenen ile gerçekleşen fark)
+kayma = 0.0005
+# Borsadaki stop tetiklenince satış limit fiyatı stop'un bu kadar altına konur.
+stop_limit_payi = 0.005
+
+[borsa_kurallari]
+# Sanal mod ve geçmiş test için. Demo/testnet/gerçek modda bu değerler borsadan okunur.
+# En küçük miktar adımı (Binance BTC/USDT: 0.00001 BTC)
+miktar_adimi = 0.00001
+# En küçük işlem tutarı, karşıt para cinsinden (Binance BTC/USDT: 5 USDT)
+asgari_tutar = 5.0
