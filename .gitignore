@@ -2,7 +2,7 @@
 .venv/
 __pycache__/
 .pytest_cache/
-veri/
-gunluk/
-sonuclar/
-DURDUR
+data/
+logs/
+results/
+STOP

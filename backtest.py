@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Geçmiş test: TEK bir stratejiyi geçmiş Binance verisinde dener ve "al ve tut" ile kıyaslar.
-Adayları dürüstçe karşılaştırmak için laboratuvar.py'yi kullan; bu araç hızlı bakış içindir.
+"""Backtest: tries ONE strategy on historical Binance data and compares it with buy-and-hold.
+Use lab.py to compare the candidates honestly; this tool is for a quick look.
 
-    .venv/bin/python backtest.py --baslangic 2021-01-01
-    .venv/bin/python backtest.py --baslangic 2021-01-01 --strateji aday2b
-    .venv/bin/python backtest.py --baslangic 2023-01-01 --bitis 2024-12-31
-    .venv/bin/python backtest.py --csv araclar/ornek.csv     # internetsiz deneme
+    .venv/bin/python backtest.py --start 2021-01-01
+    .venv/bin/python backtest.py --start 2021-01-01 --strategy momentum_28d_stop
+    .venv/bin/python backtest.py --start 2023-01-01 --end 2024-12-31
+    .venv/bin/python backtest.py --csv data/sample.csv     # offline
 
-Sonuçlar sonuclar/ klasörüne yazılır; panelde (streamlit run panel.py) grafik olarak görünür.
+Results are written to results/ and shown as charts in the dashboard (streamlit run dashboard.py).
 """
 from __future__ import annotations
 
@@ -18,65 +18,65 @@ import sys
 
 import pandas as pd
 
-from kripto.ayarlar import PROJE, yukle
-from kripto.gecmis_test import calistir, ozet_metni
+from btclab.backtester import run, summary_text
+from btclab.settings import PROJECT, load
 
 
-def ms(tarih: str) -> int:
-    return int(pd.Timestamp(tarih, tz="UTC").timestamp() * 1000)
+def ms(date: str) -> int:
+    return int(pd.Timestamp(date, tz="UTC").timestamp() * 1000)
 
 
-def veri_getir(a, baslangic: str, bitis: str | None, yenile: bool) -> pd.DataFrame:
-    from kripto.veri import BinanceVeri
+def fetch_data(s, start: str, end: str | None, refresh: bool) -> pd.DataFrame:
+    from btclab.data import BinanceData
 
-    ad = f"gecmis_{a.sembol.replace('/', '')}_{a.zaman_araligi}_{baslangic}_{bitis or 'simdi'}.csv"
-    onbellek = PROJE / "veri" / ad
-    if onbellek.exists() and not yenile and bitis:
-        return pd.read_csv(onbellek)
-    v = BinanceVeri(a.sembol, a.zaman_araligi)
-    df = v.gecmis(ms(baslangic), ms(bitis) if bitis else None)
-    onbellek.parent.mkdir(exist_ok=True)
-    df.to_csv(onbellek, index=False)
+    name = f"history_{s.symbol.replace('/', '')}_{s.timeframe}_{start}_{end or 'now'}.csv"
+    cache = PROJECT / "data" / name
+    if cache.exists() and not refresh and end:
+        return pd.read_csv(cache)
+    d = BinanceData(s.symbol, s.timeframe)
+    df = d.history(ms(start), ms(end) if end else None)
+    cache.parent.mkdir(exist_ok=True)
+    df.to_csv(cache, index=False)
     return df
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Stratejiyi geçmiş veride dene")
-    p.add_argument("--baslangic", default="2021-01-01", help="YYYY-AA-GG (varsayılan 2021-01-01)")
-    p.add_argument("--bitis", help="YYYY-AA-GG (varsayılan: bugün)")
-    p.add_argument("--csv", help="Binance yerine bu CSV dosyasını kullan")
-    p.add_argument("--yenile", action="store_true", help="önbelleği yok say, veriyi yeniden indir")
-    p.add_argument("--ayar", help="ayar dosyası (varsayılan: config.toml)")
-    p.add_argument("--sermaye", type=float, help="baslangic_sermaye'yi bu deneme için değiştir")
-    p.add_argument("--sermaye-modu", choices=["bilesik", "sabit"], help="sermaye_modu'nu bu deneme için değiştir")
-    p.add_argument("--strateji", help="config'teki strateji yerine bunu dene (aday0, aday1a, ... aday3)")
+    p = argparse.ArgumentParser(description="Try a strategy on historical data")
+    p.add_argument("--start", default="2021-01-01", help="YYYY-MM-DD (default 2021-01-01)")
+    p.add_argument("--end", help="YYYY-MM-DD (default: today)")
+    p.add_argument("--csv", help="use this CSV file instead of Binance")
+    p.add_argument("--refresh", action="store_true", help="ignore the cache and download again")
+    p.add_argument("--config", help="settings file (default: config.toml)")
+    p.add_argument("--capital", type=float, help="override starting_capital for this run")
+    p.add_argument("--capital-mode", choices=["compound", "fixed"], help="override capital_mode for this run")
+    p.add_argument("--strategy", help="try this instead of the strategy in the config")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    degisiklik = {}
-    if args.sermaye:
-        degisiklik["baslangic_sermaye"] = args.sermaye
-    if args.sermaye_modu:
-        degisiklik["sermaye_modu"] = args.sermaye_modu
-    if args.strateji:
-        degisiklik["strateji"] = args.strateji
-    a = yukle(args.ayar, **degisiklik)
-    df = pd.read_csv(args.csv) if args.csv else veri_getir(a, args.baslangic, args.bitis, args.yenile)
-    print(f"{a.sembol} {a.zaman_araligi}: {len(df)} mum\n")
+    overrides = {}
+    if args.capital:
+        overrides["starting_capital"] = args.capital
+    if args.capital_mode:
+        overrides["capital_mode"] = args.capital_mode
+    if args.strategy:
+        overrides["strategy"] = args.strategy
+    s = load(args.config, **overrides)
+    df = pd.read_csv(args.csv) if args.csv else fetch_data(s, args.start, args.end, args.refresh)
+    print(f"{s.symbol} {s.timeframe}: {len(df)} candles\n")
 
-    sonuc = calistir(df, a)
-    print(ozet_metni(sonuc.ozet))
+    result = run(df, s)
+    print(summary_text(result.summary))
 
-    cikti = PROJE / "sonuclar"
-    cikti.mkdir(exist_ok=True)
-    sonuc.sermaye.to_csv(cikti / "backtest_sermaye.csv", index=False)
-    sonuc.islemler.to_csv(cikti / "backtest_islemler.csv", index=False)
-    ayar_ozeti = {k: getattr(a, k) for k in ("strateji", "sembol", "zaman_araligi", "hizli_ema", "yavas_ema",
-                                             "atr_periyot", "atr_carpani", "risk_orani", "sermaye_modu",
-                                             "baslangic_sermaye", "komisyon", "kayma")}
-    (cikti / "backtest_ozet.json").write_text(
-        json.dumps({**sonuc.ozet, "ayarlar": ayar_ozeti}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\nSonuçlar: {cikti}/")
+    out = PROJECT / "results"
+    out.mkdir(exist_ok=True)
+    result.equity.to_csv(out / "backtest_equity.csv", index=False)
+    result.trades.to_csv(out / "backtest_trades.csv", index=False)
+    settings = {k: getattr(s, k) for k in ("strategy", "symbol", "timeframe", "fast_ema", "slow_ema",
+                                           "atr_period", "atr_multiplier", "risk_per_trade", "capital_mode",
+                                           "starting_capital", "fee_rate", "slippage")}
+    (out / "backtest_summary.json").write_text(
+        json.dumps({**result.summary, "settings": settings}, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nResults: {out}/")
     return 0
 
 

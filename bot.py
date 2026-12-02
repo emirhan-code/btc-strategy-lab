@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Kripto bot: tek seferlik çalışır ve çıkar.
+"""Trading bot: runs once and exits.
 
-Her çalıştırmada:
-  1. Son 4 saatlik (ve gerekiyorsa günlük) mumları çeker; bilgisayar kapalıyken kaçanlar dahil.
-  2. Açık pozisyonun stop'u bu arada çalıştı mı, bakar.
-  3. Seçili strateji (config.toml → strateji) son kapanmış muma göre hedef pay ve stop belirler.
-  4. Hedef değiştiyse alır / satar / azaltır; alıştan önce risk bekçisine sorar.
-  5. Her şeyi veri/<mod>.db dosyasına, özetini gunluk/bot.log dosyasına yazar.
+On every run:
+  1. Fetches the latest 4-hour (and, if needed, daily) candles, including the ones missed while the computer was off.
+  2. Checks whether the open position's stop was hit in the meantime.
+  3. The selected strategy (config.toml -> strategy) sets a target share and a stop from the last closed candle.
+  4. If the target changed it buys / sells / reduces; before buying it asks the risk guard.
+  5. Writes everything to data/<mode>.db and a summary to logs/bot.log.
 
-systemd timer bunu 4 saatte bir çalıştırır. Elle de çalıştırabilirsin:
-    .venv/bin/python bot.py              # normal çalıştırma
-    .venv/bin/python bot.py --durum      # sadece özet
-    .venv/bin/python bot.py --hepsini-kapat
+A systemd timer runs it every 4 hours. You can also run it by hand:
+    .venv/bin/python bot.py              # normal run
+    .venv/bin/python bot.py --status     # summary only
+    .venv/bin/python bot.py --close-all
 """
 from __future__ import annotations
 
@@ -22,397 +22,397 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 import ccxt
-import pandas as pd
 
-from kripto.ayarlar import PROJE, yukle
-from kripto.borsa import KAYIP, Dolum, SanalBorsa
-from kripto.gecmis_test import hedef_degisti
-from kripto.kayit import Kayit
-from kripto.risk import RiskBekcisi
-from kripto.strateji import islem_sermayesi
-from kripto.stratejiler import Baglam, Karar, olustur
+from btclab.backtester import target_changed
+from btclab.exchange import MISSING, Fill, PaperExchange
+from btclab.journal import Journal
+from btclab.risk import RiskGuard
+from btclab.settings import PROJECT, load
+from btclab.strategies import Context, Decision, create
+from btclab.strategy import trading_capital
 
 log = logging.getLogger("bot")
-GUVENLIK_PAYI = 0.999  # stop, anlık fiyatın en az %0.1 altında olmalı
+SAFETY_MARGIN = 0.999  # the stop must be at least 0.1% below the current price
 
 
-def mum_basi(zaman_ms: int, sure_ms: int) -> int:
-    return zaman_ms - zaman_ms % sure_ms
+def candle_start(t_ms: int, dur_ms: int) -> int:
+    return t_ms - t_ms % dur_ms
 
 
-def tarih(ms: int) -> str:
-    return pd.to_datetime(ms, unit="ms", utc=True).tz_convert("Europe/Istanbul").strftime("%d.%m %H:%M")
+def fmt_time(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000).strftime("%m-%d %H:%M")  # local time
 
 
 class Bot:
-    def __init__(self, a, veri, borsa, kayit: Kayit, bekci: RiskBekcisi, strateji=None):
-        self.a, self.veri, self.borsa, self.kayit, self.bekci = a, veri, borsa, kayit, bekci
-        self.strat = strateji or olustur(a.strateji, a)
+    def __init__(self, s, data, exchange, journal: Journal, guard: RiskGuard, strategy=None):
+        self.s, self.data, self.exchange, self.journal, self.guard = s, data, exchange, journal, guard
+        self.strat = strategy or create(s.strategy, s)
 
-    # ------------------------------------------------------------------ ana akış
-    def calistir(self, hepsini_kapat: bool = False) -> str:
-        a, st = self.a, self.strat
-        simdi = self.veri.simdi_ms()
-        sure = self.veri.sure_ms
-        son_islenen = int(self.kayit.durum_oku("son_islenen_mum", 0))
-        poz = self.kayit.pozisyon()
+    # ------------------------------------------------------------------ main flow
+    def run(self, close_all: bool = False) -> str:
+        s, st = self.s, self.strat
+        now = self.data.now_ms()
+        dur = self.data.dur_ms
+        last_processed = int(self.journal.get_state("last_processed_candle", 0))
+        pos = self.journal.position()
 
-        # Veri: uzun süre kapalı kaldıysa stop kontrolü için o günden bu yana tüm mumlar gerekir.
-        adet = self._isinma_4s()
-        if son_islenen and poz is not None:
-            adet = max(adet, int((simdi - son_islenen) // sure) + 3)
-        mumlar = self.veri.mumlar(min(adet, 999))
-        if son_islenen and poz is not None and mumlar["zaman"].min() > son_islenen + sure:
-            log.warning("Bot çok uzun süre çalışmamış; bazı eski mumlar stop için kontrol edilemedi.")
-        kapali = mumlar[mumlar["kapandi"]].drop(columns="kapandi").reset_index(drop=True)
-        gunluk = kapali.iloc[0:0]
-        if st.gunluk_isinma:
-            g = self.veri.mumlar(min(st.gunluk_adet, 999), "1d")
-            gunluk = g[g["kapandi"]].drop(columns="kapandi").reset_index(drop=True)
-            if len(gunluk) < st.gunluk_isinma + 1:
-                raise RuntimeError(f"Yeterli günlük mum yok ({len(gunluk)}/{st.gunluk_isinma + 1})")
-        anahtar = f"strateji_durumu_{st.ad}"
-        st.durum = json.loads(self.kayit.durum_oku(anahtar) or "{}")
-        st.hazirla(kapali, gunluk)
-        self.kayit.durum_yaz(anahtar, json.dumps(st.durum_yeni))
-        if len(kapali) < st.isinma_4s:
-            raise RuntimeError(f"Yeterli 4 saatlik mum yok ({len(kapali)}/{st.isinma_4s})")
-        son = kapali.iloc[-1]
-        fiyat = self.borsa.fiyat()
+        # Data: if the bot was off for a long time, the stop check needs every candle since then.
+        count = self._candles_to_fetch()
+        if last_processed and pos is not None:
+            count = max(count, int((now - last_processed) // dur) + 3)
+        candles = self.data.candles(min(count, 999))
+        if last_processed and pos is not None and candles["time"].min() > last_processed + dur:
+            log.warning("The bot has not run for a very long time; some old candles could not be checked for the stop.")
+        closed = candles[candles["closed"]].drop(columns="closed").reset_index(drop=True)
+        daily = closed.iloc[0:0]
+        if st.daily_warmup:
+            d = self.data.candles(min(st.daily_candles, 999), "1d")
+            daily = d[d["closed"]].drop(columns="closed").reset_index(drop=True)
+            if len(daily) < st.daily_warmup + 1:
+                raise RuntimeError(f"Not enough daily candles ({len(daily)}/{st.daily_warmup + 1})")
+        key = f"strategy_state_{st.name}"
+        st.state = json.loads(self.journal.get_state(key) or "{}")
+        st.prepare(closed, daily)
+        self.journal.set_state(key, json.dumps(st.new_state))
+        if len(closed) < st.warmup_4h:
+            raise RuntimeError(f"Not enough 4-hour candles ({len(closed)}/{st.warmup_4h})")
+        last = closed.iloc[-1]
+        price = self.exchange.price()
 
-        # 1) Bot kapalıyken stop çalıştı mı?
-        if poz is not None and poz.stop > 0:
-            sonuc = self.borsa.stop_kontrol(poz, mumlar[mumlar["zaman"] > son_islenen])
-            if sonuc == KAYIP:
-                poz = self._stopu_onar(poz, fiyat, simdi)
-            elif sonuc is not None:
-                kar = self.kayit.pozisyon_kapat(sonuc, "stop", mum_basi(sonuc.zaman, sure))
-                log.info("STOP çalışmış (%s): %.5f %s @ %.2f, kâr/zarar %+.2f %s",
-                         tarih(sonuc.zaman), sonuc.miktar, a.taban, sonuc.fiyat, kar, a.karsit)
-                poz = None
-        # Stop tetiklendi ama ani düşüşte limit emri dolmadıysa: piyasa fiyatından sat.
-        if poz is not None and poz.stop > 0 and fiyat < poz.stop:
-            log.warning("Fiyat (%.2f) stop'un (%.2f) altında ve stop dolmamış, piyasadan satılıyor.",
-                        fiyat, poz.stop)
-            self._kapat(poz, "stop_gecildi", mum_basi(simdi, sure), fiyat, simdi)
-            poz = None
-        self.kayit.durum_yaz("son_islenen_mum", int(son.zaman))
+        # 1) Was the stop hit while the bot was off?
+        if pos is not None and pos.stop > 0:
+            result = self.exchange.check_stop(pos, candles[candles["time"] > last_processed])
+            if result == MISSING:
+                pos = self._repair_stop(pos, price, now)
+            elif result is not None:
+                pnl = self.journal.close_position(result, "stop", candle_start(result.time, dur))
+                log.info("STOP was hit (%s): %.5f %s @ %.2f, P&L %+.2f %s",
+                         fmt_time(result.time), result.amount, s.base, result.price, pnl, s.quote)
+                pos = None
+        # The stop triggered but its limit order did not fill in a fast drop: sell at market.
+        if pos is not None and pos.stop > 0 and price < pos.stop:
+            log.warning("Price (%.2f) is below the stop (%.2f) and the stop did not fill, selling at market.",
+                        price, pos.stop)
+            self._close(pos, "stop_gapped", candle_start(now, dur), price, now)
+            pos = None
+        self.journal.set_state("last_processed_candle", int(last.time))
 
-        # 2) Karar
-        son_cikis = self.kayit.durum_oku("son_cikis_mumu")
-        b = Baglam(len(kapali) - 1, len(gunluk) - 1, poz is not None,
-                   poz.stop if poz else 0.0, int(son_cikis) if son_cikis else None)
-        karar = Karar(0.0, None, "Elle kapatma (--hepsini-kapat)") if hepsini_kapat else st.karar(b)
+        # 2) Decision
+        last_exit = self.journal.get_state("last_exit_candle")
+        c = Context(len(closed) - 1, len(daily) - 1, pos is not None,
+                    pos.stop if pos else 0.0, int(last_exit) if last_exit else None)
+        decision = Decision(0.0, None, "Manual close (--close-all)") if close_all else st.decide(c)
 
-        # 3) Uygula
-        eylem, neden = self._uygula(karar, fiyat, simdi, int(son.zaman), elle=hepsini_kapat)
+        # 3) Apply
+        action, reason = self._apply(decision, price, now, int(last.time), manual=close_all)
 
-        # 4) Kayıt
-        self.kayit.karar_yaz(simdi, int(son.zaman), float(son.kapanis), eylem, neden,
-                             st.ad, karar.hedef_pay)
-        sermaye = self._sermaye(fiyat)
-        self.kayit.sermaye_yaz(simdi, sermaye, fiyat)
-        log.info("[%s/%s] %s kapanışı %.2f | %s: %s | Sermaye %.2f %s",
-                 a.mod, st.ad, tarih(int(son.zaman) + sure), son.kapanis,
-                 eylem, neden, sermaye, a.karsit)
-        return eylem
+        # 4) Record
+        self.journal.record_decision(now, int(last.time), float(last.close), action, reason,
+                                     st.name, decision.target_share)
+        equity = self._equity(price)
+        self.journal.record_equity(now, equity, price)
+        log.info("[%s/%s] close at %s: %.2f | %s: %s | Equity %.2f %s",
+                 s.mode, st.name, fmt_time(int(last.time) + dur), last.close,
+                 action, reason, equity, s.quote)
+        return action
 
-    def _isinma_4s(self) -> int:
-        # Tek istekte çekilebilen en fazla 4s mum (~166 gün); ortalamalar için fazlasıyla yeterli.
+    def _candles_to_fetch(self) -> int:
+        # The most 4h candles one request can fetch (~166 days); more than enough for the averages.
         return 999
 
-    # ------------------------------------------------------------------ uygulama
-    def _uygula(self, karar: Karar, fiyat: float, simdi: int, mum: int, elle: bool = False):
-        poz = self.kayit.pozisyon()
-        son_hedef = float(self.kayit.durum_oku("hedef", 0) or 0)
-        eylem, neden, hedef = "BEKLE", karar.neden, karar.hedef_pay
-        islem_oldu = False
+    # ------------------------------------------------------------------ applying decisions
+    def _apply(self, decision: Decision, price: float, now: int, candle: int, manual: bool = False):
+        pos = self.journal.position()
+        last_target = float(self.journal.get_state("target", 0) or 0)
+        action, reason, target = "HOLD", decision.reason, decision.target_share
+        traded = False
 
-        if hedef is not None and hedef_degisti(hedef, son_hedef, poz is not None):
-            if hedef <= 0:
-                if poz:
-                    self._kapat(poz, "elle" if elle else "sinyal", mum, fiyat, simdi)
-                    eylem = "SAT"
-                self.kayit.durum_yaz("hedef", 0)
+        if target is not None and target_changed(target, last_target, pos is not None):
+            if target <= 0:
+                if pos:
+                    self._close(pos, "manual" if manual else "signal", candle, price, now)
+                    action = "SELL"
+                self.journal.set_state("target", 0)
             else:
-                mevcut = poz.miktar * fiyat if poz else 0.0
-                fark = hedef * islem_sermayesi(self._sermaye(fiyat), self.a) - mevcut
-                asgari = self.borsa.asgari_tutar()
-                if fark >= asgari:
-                    eylem, neden = self._artir(poz, fark, karar, fiyat, simdi, mum)
-                    islem_oldu = eylem in ("AL", "AL+SAT")
-                elif fark <= -asgari and poz:
-                    eylem, ek = self._azalt(poz, -fark, hedef, fiyat, simdi, mum)
-                    neden += ek
-                    islem_oldu = eylem == "AZALT"
+                current = pos.amount * price if pos else 0.0
+                gap = target * trading_capital(self._equity(price), self.s) - current
+                min_value = self.exchange.min_notional()
+                if gap >= min_value:
+                    action, reason = self._increase(pos, gap, decision, price, now, candle)
+                    traded = action in ("BUY", "BUY+SELL")
+                elif gap <= -min_value and pos:
+                    action, extra = self._reduce(pos, -gap, target, price, now, candle)
+                    reason += extra
+                    traded = action == "REDUCE"
                 else:
-                    self.kayit.durum_yaz("hedef", hedef)
+                    self.journal.set_state("target", target)
 
-        poz = self.kayit.pozisyon()
-        if poz is not None and not islem_oldu and karar.stop is not None and karar.stop > 0:
-            neden += self._stopu_guncelle(poz, karar.stop, fiyat, simdi, mum)
-        return eylem, neden
+        pos = self.journal.position()
+        if pos is not None and not traded and decision.stop is not None and decision.stop > 0:
+            reason += self._move_stop(pos, decision.stop, price, now, candle)
+        return action, reason
 
-    def _artir(self, poz, fark: float, karar: Karar, fiyat: float, simdi: int, mum: int):
-        a = self.a
-        izin, sebep = self.bekci.giris_izni(self._sermaye(fiyat), simdi)
-        if not izin:
-            log.warning("Risk bekçisi engelledi: %s", sebep)
-            return "ENGEL", sebep
-        miktar = min(fark, self.borsa.serbest_karsit() * 0.98) / fiyat
-        miktar = self.borsa.miktar_yuvarla(miktar)
+    def _increase(self, pos, gap: float, decision: Decision, price: float, now: int, candle: int):
+        s = self.s
+        allowed, why = self.guard.entry_allowed(self._equity(price), now)
+        if not allowed:
+            log.warning("Blocked by the risk guard: %s", why)
+            return "BLOCKED", why
+        amount = min(gap, self.exchange.free_quote() * 0.98) / price
+        amount = self.exchange.round_amount(amount)
 
-        # Borsanın en küçük işlem tutarı hem alışa hem de stop emrine uygulanır.
-        toz = self._toz()
-        tahmini = self.borsa.miktar_yuvarla(miktar * (1 - a.komisyon) + toz)
-        toplam = (poz.miktar if poz else 0.0) + tahmini
-        if poz is None and karar.stop_mesafe:
-            stop = fiyat - karar.stop_mesafe
+        # The exchange's minimum order value applies to the buy and to the stop order.
+        dust = self._dust()
+        expected = self.exchange.round_amount(amount * (1 - s.fee_rate) + dust)
+        total = (pos.amount if pos else 0.0) + expected
+        if pos is None and decision.stop_distance:
+            stop = price - decision.stop_distance
         else:
-            stop = karar.stop or (poz.stop if poz and poz.stop > 0 else None)
-        if stop is not None and not 0 < stop < fiyat * GUVENLIK_PAYI:
-            return "ENGEL", "Stop mesafesi geçersiz"
-        asgari = self.borsa.asgari_tutar()
-        alt = stop * (1 - a.stop_limit_payi) if stop else fiyat
-        if miktar * fiyat < asgari or toplam * alt < asgari * 1.02:
-            return "ENGEL", (f"Bütçe küçük: işlem {miktar * fiyat:.2f}, stop emri {toplam * alt:.2f} "
-                             f"{a.karsit} olurdu; borsanın alt sınırı {asgari:.2f} {a.karsit}")
+            stop = decision.stop or (pos.stop if pos and pos.stop > 0 else None)
+        if stop is not None and not 0 < stop < price * SAFETY_MARGIN:
+            return "BLOCKED", "Invalid stop distance"
+        min_value = self.exchange.min_notional()
+        floor = stop * (1 - s.stop_limit_buffer) if stop else price
+        if amount * price < min_value or total * floor < min_value * 1.02:
+            return "BLOCKED", (f"Budget too small: the order would be {amount * price:.2f} and the stop order "
+                               f"{total * floor:.2f} {s.quote}; the exchange minimum is {min_value:.2f} {s.quote}")
 
-        dolum = self.borsa.piyasa_al(miktar, simdi)
-        # Komisyon düşülünce miktar borsa adımına tam oturmaz; artan kırıntı (toz) sonraki alışa eklenir.
-        net = dolum.net_miktar + toz
-        elde = self.borsa.miktar_yuvarla(net)
-        self.kayit.durum_yaz("toz", max(0.0, net - elde))
-        if poz is None:
-            stop = dolum.fiyat - karar.stop_mesafe if karar.stop_mesafe else karar.stop
+        fill = self.exchange.market_buy(amount, now)
+        # After the fee, the amount no longer fits the exchange step; the leftover (dust) is added to the next buy.
+        net = fill.net_amount + dust
+        held = self.exchange.round_amount(net)
+        self.journal.set_state("dust", max(0.0, net - held))
+        if pos is None:
+            stop = fill.price - decision.stop_distance if decision.stop_distance else decision.stop
         else:
-            self.borsa.stop_iptal(poz.stop_id)  # eskisini kaldır, toplam miktar için yenisi konacak
-        yeni_miktar = (poz.miktar if poz else 0.0) + elde
-        stop_id = self._stop_koy(yeni_miktar, stop) if stop else None
-        self.kayit.pozisyon_artir(dolum, elde, stop or 0.0, stop_id, beklenen=fiyat)
-        self.kayit.durum_yaz("hedef", karar.hedef_pay)
-        log.info("ALINDI: %.5f %s @ %.2f (%.2f %s)%s", elde, a.taban, dolum.fiyat, dolum.tutar,
-                 a.karsit, f", stop {stop:.2f}" if stop else ", stop yok")
+            self.exchange.cancel_stop(pos.stop_id)  # remove the old one, a new one covers the total amount
+        new_amount = (pos.amount if pos else 0.0) + held
+        stop_id = self._place_stop(new_amount, stop) if stop else None
+        self.journal.add_to_position(fill, held, stop or 0.0, stop_id, expected=price)
+        self.journal.set_state("target", decision.target_share)
+        log.info("BOUGHT: %.5f %s @ %.2f (%.2f %s)%s", held, s.base, fill.price, fill.value,
+                 s.quote, f", stop {stop:.2f}" if stop else ", no stop")
         if stop and stop_id is None:
-            log.error("Stop konamadı, güvenlik için pozisyon hemen kapatılıyor.")
-            self._kapat(self.kayit.pozisyon(), "stop_konamadi", mum, fiyat, simdi)
-            return "AL+SAT", "Alındı ama stop konamadığı için hemen satıldı"
-        ek = f", stop {stop:.2f}" if stop else ""
-        return "AL", f"{karar.neden} | {elde:.5f} {a.taban} @ {dolum.fiyat:.2f}{ek}"
+            log.error("Could not place the stop, closing the position immediately for safety.")
+            self._close(self.journal.position(), "stop_failed", candle, price, now)
+            return "BUY+SELL", "Bought, but sold immediately because the stop could not be placed"
+        extra = f", stop {stop:.2f}" if stop else ""
+        return "BUY", f"{decision.reason} | {held:.5f} {s.base} @ {fill.price:.2f}{extra}"
 
-    def _azalt(self, poz, tutar: float, hedef: float, fiyat: float, simdi: int, mum: int):
-        a = self.a
-        asgari = self.borsa.asgari_tutar()
-        q = self.borsa.miktar_yuvarla(tutar / fiyat)
-        kalan = poz.miktar - q
-        alt = poz.stop * (1 - a.stop_limit_payi) if poz.stop > 0 else fiyat
-        self.kayit.durum_yaz("hedef", hedef)
-        if q * fiyat < asgari or kalan * fiyat < 2 * asgari or kalan * alt < asgari * 1.02:
-            return "BEKLE", " | Kısmi satış borsa alt sınırına takılıyor, pozisyon olduğu gibi korunuyor"
-        self.borsa.stop_iptal(poz.stop_id)
+    def _reduce(self, pos, value: float, target: float, price: float, now: int, candle: int):
+        s = self.s
+        min_value = self.exchange.min_notional()
+        q = self.exchange.round_amount(value / price)
+        left = pos.amount - q
+        floor = pos.stop * (1 - s.stop_limit_buffer) if pos.stop > 0 else price
+        self.journal.set_state("target", target)
+        if q * price < min_value or left * price < 2 * min_value or left * floor < min_value * 1.02:
+            return "HOLD", " | A partial sale would hit the exchange minimum, keeping the position as it is"
+        self.exchange.cancel_stop(pos.stop_id)
         try:
-            dolum = self.borsa.piyasa_sat(q, simdi)
+            fill = self.exchange.market_sell(q, now)
         except ccxt.InvalidOrder as e:
-            log.error("Kısmi satış reddedildi: %s", e)
-            if poz.stop > 0:
-                sid = self._stop_koy(poz.miktar, poz.stop)
-                self.kayit.stop_guncelle(poz.stop, sid)
-            return "ENGEL", f" | Kısmi satış reddedildi: {e}"
-        kar = self.kayit.pozisyon_azalt(dolum, "azaltma", mum, beklenen=fiyat)
-        ek = f" | {q:.5f} {a.taban} satıldı, kâr/zarar {kar:+.2f}"
-        if poz.stop > 0:
-            sid = self._stop_koy(kalan, poz.stop)
+            log.error("Partial sale rejected: %s", e)
+            if pos.stop > 0:
+                sid = self._place_stop(pos.amount, pos.stop)
+                self.journal.update_stop(pos.stop, sid)
+            return "BLOCKED", f" | Partial sale rejected: {e}"
+        pnl = self.journal.reduce_position(fill, "reduce", candle, expected=price)
+        extra = f" | sold {q:.5f} {s.base}, P&L {pnl:+.2f}"
+        if pos.stop > 0:
+            sid = self._place_stop(left, pos.stop)
             if sid is None:
-                self._kapat(self.kayit.pozisyon(), "stop_konamadi", mum, fiyat, simdi)
-                return "SAT", ek + ", kalan için stop konamadı, hepsi satıldı"
-            self.kayit.stop_guncelle(poz.stop, sid)
-        log.info("AZALTILDI: %.5f %s @ %.2f, kâr/zarar %+.2f", q, a.taban, dolum.fiyat, kar)
-        return "AZALT", ek
+                self._close(self.journal.position(), "stop_failed", candle, price, now)
+                return "SELL", extra + ", could not place a stop for the rest, sold everything"
+            self.journal.update_stop(pos.stop, sid)
+        log.info("REDUCED: %.5f %s @ %.2f, P&L %+.2f", q, s.base, fill.price, pnl)
+        return "REDUCE", extra
 
-    # ------------------------------------------------------------------ yardımcılar
-    def _sermaye(self, fiyat: float) -> float:
-        """Gerçekleşen sermaye + açık pozisyonun şu anki (satılsa eline geçecek) değeri."""
-        deger = self.kayit.gerceklesen_sermaye(self.a.baslangic_sermaye)
-        poz = self.kayit.pozisyon()
-        if poz:
-            deger += poz.miktar * fiyat * (1 - self.a.komisyon) - poz.giris_maliyeti
-        return deger
+    # ------------------------------------------------------------------ helpers
+    def _equity(self, price: float) -> float:
+        """Realized equity + current (after-sale) value of the open position."""
+        value = self.journal.realized_equity(self.s.starting_capital)
+        pos = self.journal.position()
+        if pos:
+            value += pos.amount * price * (1 - self.s.fee_rate) - pos.entry_cost
+        return value
 
-    def _toz(self) -> float:
-        return float(self.kayit.durum_oku("toz", 0) or 0)
+    def _dust(self) -> float:
+        return float(self.journal.get_state("dust", 0) or 0)
 
-    def _stop_koy(self, miktar: float, stop: float) -> str | None:
-        for deneme in (1, 2):
+    def _place_stop(self, amount: float, stop: float) -> str | None:
+        for attempt in (1, 2):
             try:
-                return self.borsa.stop_koy(miktar, stop)
-            except Exception as e:  # noqa: BLE001 - her hatada aynı güvenlik davranışı
-                log.error("Stop emri konamadı (%d/2): %s", deneme, e)
+                return self.exchange.place_stop(amount, stop)
+            except Exception as e:  # noqa: BLE001 - same safety behaviour for every error
+                log.error("Could not place the stop order (%d/2): %s", attempt, e)
                 time.sleep(3)
         return None
 
-    def _kapat(self, poz, neden: str, mum_zamani: int, fiyat: float, simdi: int) -> None:
-        a = self.a
-        self.borsa.stop_iptal(poz.stop_id)
-        serbest = self.borsa.serbest_taban()
-        if serbest < poz.miktar * 0.5:
-            # Hesapta pozisyon yok: stop tam bu sırada çalışmış olabilir.
-            sonuc = self.borsa.stop_kontrol(poz, None) if poz.stop_id else None
-            if isinstance(sonuc, Dolum):
-                kar = self.kayit.pozisyon_kapat(sonuc, "stop", mum_basi(sonuc.zaman, self.veri.sure_ms))
-                log.info("Stop az önce çalışmış: kâr/zarar %+.2f %s", kar, a.karsit)
+    def _close(self, pos, reason: str, candle_time: int, price: float, now: int) -> None:
+        s = self.s
+        self.exchange.cancel_stop(pos.stop_id)
+        free = self.exchange.free_base()
+        if free < pos.amount * 0.5:
+            # The position is not in the account: the stop may have filled right now.
+            result = self.exchange.check_stop(pos, None) if pos.stop_id else None
+            if isinstance(result, Fill):
+                pnl = self.journal.close_position(result, "stop", candle_start(result.time, self.data.dur_ms))
+                log.info("The stop has just filled: P&L %+.2f %s", pnl, s.quote)
                 return
-            log.error("Hesapta pozisyon kadar %s yok (testnet sıfırlanmış ya da elle satılmış olabilir). "
-                      "Pozisyon kayıttan anlık fiyatla düşülüyor.", a.taban)
-            self.kayit.durum_yaz("toz", 0)
-            sahte = Dolum(fiyat, poz.miktar, poz.miktar, poz.miktar * fiyat, 0.0, simdi)
-            self.kayit.pozisyon_kapat(sahte, "kayip", mum_zamani)
+            log.error("The account does not hold the position's %s (testnet reset or sold by hand?). "
+                      "Removing the position from the journal at the current price.", s.base)
+            self.journal.set_state("dust", 0)
+            fake = Fill(price, pos.amount, pos.amount, pos.amount * price, 0.0, now)
+            self.journal.close_position(fake, "missing", candle_time)
             return
-        miktar = self.borsa.miktar_yuvarla(min(poz.miktar, serbest))
+        amount = self.exchange.round_amount(min(pos.amount, free))
         try:
-            dolum = self.borsa.piyasa_sat(miktar, simdi)
+            fill = self.exchange.market_sell(amount, now)
         except ccxt.InvalidOrder as e:
-            # Örn. fiyat çok düştü ve pozisyonun değeri borsanın alt sınırının altında kaldı.
-            log.error("Satış reddedildi (%s). %s hesapta küçük bakiye olarak kaldı; Binance'te "
-                      "'küçük bakiyeleri dönüştür' ile çevirebilirsin. Kayıttan anlık fiyatla düşülüyor.",
-                      e, a.taban)
-            sahte = Dolum(fiyat, poz.miktar, poz.miktar, poz.miktar * fiyat * (1 - a.komisyon), 0.0, simdi)
-            self.kayit.pozisyon_kapat(sahte, "satilamadi", mum_zamani)
+            # e.g. the price fell so much that the position is worth less than the exchange minimum.
+            log.error("Sale rejected (%s). The %s stays in the account as a small balance; on Binance you can "
+                      "use 'Convert small balances'. Removing it from the journal at the current price.",
+                      e, s.base)
+            fake = Fill(price, pos.amount, pos.amount, pos.amount * price * (1 - s.fee_rate), 0.0, now)
+            self.journal.close_position(fake, "unsellable", candle_time)
             return
-        kar = self.kayit.pozisyon_kapat(dolum, neden, mum_zamani, beklenen=fiyat)
-        log.info("SATILDI (%s): %.5f %s @ %.2f, kâr/zarar %+.2f %s",
-                 neden, miktar, a.taban, dolum.fiyat, kar, a.karsit)
+        pnl = self.journal.close_position(fill, reason, candle_time, expected=price)
+        log.info("SOLD (%s): %.5f %s @ %.2f, P&L %+.2f %s",
+                 reason, amount, s.base, fill.price, pnl, s.quote)
 
-    def _stopu_onar(self, poz, fiyat: float, simdi: int):
-        """Stop emri borsada yoksa yeniden koyar. Konamazsa güvenlik için satar."""
-        log.warning("Stop emri borsada bulunamadı ya da iptal edilmiş, yeniden konuyor.")
-        mum = mum_basi(simdi, self.veri.sure_ms)
-        if poz.stop >= fiyat * GUVENLIK_PAYI:
-            log.warning("Fiyat stop seviyesinin altına inmiş, piyasa fiyatından satılıyor.")
-            self._kapat(poz, "stop_gecildi", mum, fiyat, simdi)
+    def _repair_stop(self, pos, price: float, now: int):
+        """Places the stop again if it is missing on the exchange. Sells for safety if that fails."""
+        log.warning("The stop order was not found on the exchange or was cancelled, placing it again.")
+        candle = candle_start(now, self.data.dur_ms)
+        if pos.stop >= price * SAFETY_MARGIN:
+            log.warning("The price has fallen below the stop level, selling at market.")
+            self._close(pos, "stop_gapped", candle, price, now)
             return None
-        serbest = self.borsa.serbest_taban()
-        if serbest < poz.miktar * 0.5:
-            self._kapat(poz, "kayip", mum, fiyat, simdi)  # bakiye yok → kayıttan düşer
+        free = self.exchange.free_base()
+        if free < pos.amount * 0.5:
+            self._close(pos, "missing", candle, price, now)  # no balance -> removed from the journal
             return None
-        miktar = self.borsa.miktar_yuvarla(min(poz.miktar, serbest))
-        sid = self._stop_koy(miktar, poz.stop)
+        amount = self.exchange.round_amount(min(pos.amount, free))
+        sid = self._place_stop(amount, pos.stop)
         if sid is None:
-            self._kapat(poz, "stop_konamadi", mum, fiyat, simdi)
+            self._close(pos, "stop_failed", candle, price, now)
             return None
-        self.kayit.stop_guncelle(poz.stop, sid, miktar)
-        return self.kayit.pozisyon()
+        self.journal.update_stop(pos.stop, sid, amount)
+        return self.journal.position()
 
-    def _stopu_guncelle(self, poz, istenen: float, fiyat: float, simdi: int, mum: int) -> str:
-        a = self.a
-        if poz.stop > 0 and abs(istenen - poz.stop) <= poz.stop * 0.002:
-            return ""  # çok küçük değişimde emir yenilemeye değmez
-        if istenen >= fiyat * GUVENLIK_PAYI:
-            return " | Fiyat stop seviyesine çok yakın, stop bu tur değiştirilmedi"
-        if poz.miktar * istenen * (1 - a.stop_limit_payi) < self.borsa.asgari_tutar() * 1.02:
-            return " | Yeni stop borsa alt sınırının altında kalıyor, eski stop korunuyor"
-        eski = poz.stop
-        self.borsa.stop_iptal(poz.stop_id)
-        sid = self._stop_koy(poz.miktar, istenen)
+    def _move_stop(self, pos, wanted: float, price: float, now: int, candle: int) -> str:
+        s = self.s
+        if pos.stop > 0 and abs(wanted - pos.stop) <= pos.stop * 0.002:
+            return ""  # not worth replacing the order for a tiny change
+        if wanted >= price * SAFETY_MARGIN:
+            return " | Price is too close to the stop level, stop not changed this round"
+        if pos.amount * wanted * (1 - s.stop_limit_buffer) < self.exchange.min_notional() * 1.02:
+            return " | The new stop would be below the exchange minimum, keeping the old stop"
+        old = pos.stop
+        self.exchange.cancel_stop(pos.stop_id)
+        sid = self._place_stop(pos.amount, wanted)
         if sid is None:
-            if eski > 0:
-                sid = self._stop_koy(poz.miktar, eski)
+            if old > 0:
+                sid = self._place_stop(pos.amount, old)
             if sid is None:
-                self._kapat(poz, "stop_konamadi", mum, fiyat, simdi)
-                return " | Stop konamadı, güvenlik için satıldı"
-            self.kayit.stop_guncelle(eski, sid)
-            return " | Yeni stop konamadı, eskisi geri kondu"
-        self.kayit.stop_guncelle(istenen, sid)
-        return f" | Stop {eski:.2f} → {istenen:.2f}" if eski > 0 else f" | Stop {istenen:.2f}"
+                self._close(pos, "stop_failed", candle, price, now)
+                return " | Could not place a stop, sold for safety"
+            self.journal.update_stop(old, sid)
+            return " | Could not place the new stop, the old one was restored"
+        self.journal.update_stop(wanted, sid)
+        return f" | Stop {old:.2f} -> {wanted:.2f}" if old > 0 else f" | Stop {wanted:.2f}"
 
 
-# ---------------------------------------------------------------------- komut satırı
-def gunluk_kur() -> None:
-    (PROJE / "gunluk").mkdir(exist_ok=True)
-    bicim = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
-    dosya = RotatingFileHandler(PROJE / "gunluk" / "bot.log", maxBytes=2_000_000,
-                                backupCount=3, encoding="utf-8")
-    ekran = logging.StreamHandler(sys.stdout)
-    for h in (dosya, ekran):
-        h.setFormatter(bicim)
-    logging.basicConfig(level=logging.INFO, handlers=[dosya, ekran])
+# ---------------------------------------------------------------------- command line
+def setup_logging() -> None:
+    (PROJECT / "logs").mkdir(exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    file_handler = RotatingFileHandler(PROJECT / "logs" / "bot.log", maxBytes=2_000_000,
+                                       backupCount=3, encoding="utf-8")
+    screen = logging.StreamHandler(sys.stdout)
+    for h in (file_handler, screen):
+        h.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[file_handler, screen])
 
 
-def durum_yazdir(a, kayit: Kayit) -> None:
-    print(f"Mod: {a.mod}  Strateji: {a.strateji}  Sembol: {a.sembol}")
-    print(f"Gerçekleşen sermaye: {kayit.gerceklesen_sermaye(a.baslangic_sermaye):.2f} {a.karsit} "
-          f"(başlangıç {a.baslangic_sermaye:.2f})")
-    poz = kayit.pozisyon()
-    if poz:
-        stop = f"stop {poz.stop:.2f}" if poz.stop > 0 else "stop yok"
-        print(f"Açık pozisyon: {poz.miktar:.5f} {a.taban} @ {poz.giris_fiyati:.2f}, {stop}, "
-              f"açılış {tarih(poz.acilis_zamani)}")
+def print_status(s, journal: Journal) -> None:
+    print(f"Mode: {s.mode}  Strategy: {s.strategy}  Symbol: {s.symbol}")
+    print(f"Realized equity: {journal.realized_equity(s.starting_capital):.2f} {s.quote} "
+          f"(start {s.starting_capital:.2f})")
+    pos = journal.position()
+    if pos:
+        stop = f"stop {pos.stop:.2f}" if pos.stop > 0 else "no stop"
+        print(f"Open position: {pos.amount:.5f} {s.base} @ {pos.entry_price:.2f}, {stop}, "
+              f"opened {fmt_time(pos.opened_at)}")
     else:
-        print("Açık pozisyon yok")
-    son = kayit.db.execute(
-        "SELECT zaman, karar, aciklama FROM kararlar ORDER BY id DESC LIMIT 5").fetchall()
-    for z, k, ac in reversed(son):
-        print(f"  {tarih(z)}  {k:6} {ac}")
+        print("No open position")
+    last = journal.db.execute(
+        "SELECT time, decision, note FROM decisions ORDER BY id DESC LIMIT 5").fetchall()
+    for t, d, note in reversed(last):
+        print(f"  {fmt_time(t)}  {d:8} {note}")
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Kripto bot (tek seferlik çalıştırma)")
-    p.add_argument("--ayar", help="ayar dosyası (varsayılan: config.toml)")
-    p.add_argument("--durum", action="store_true", help="sadece özet göster")
-    p.add_argument("--hepsini-kapat", action="store_true", help="açık pozisyonu sat, stop'u iptal et")
-    p.add_argument("--zirveyi-sifirla", action="store_true",
-                   help="düşüş limiti dolduysa, inceledikten sonra yeniden başlatmak için")
+    p = argparse.ArgumentParser(description="BTC trading bot (single run)")
+    p.add_argument("--config", help="settings file (default: config.toml)")
+    p.add_argument("--status", action="store_true", help="only show a summary")
+    p.add_argument("--close-all", action="store_true", help="sell the open position and cancel the stop")
+    p.add_argument("--reset-peak", action="store_true",
+                   help="after the drawdown limit was hit and you reviewed it, start measuring again")
     args = p.parse_args(argv)
 
     if os.geteuid() == 0:
-        print("Botu sudo/root ile çalıştırma: dosyalar root'a ait olur ve zamanlayıcı çalışamaz.",
+        print("Do not run the bot with sudo/root: files would belong to root and the timer could not run.",
               file=sys.stderr)
         return 2
-    gunluk_kur()
+    setup_logging()
     try:
-        a = yukle(args.ayar)
+        s = load(args.config)
     except ValueError as e:
         log.error("%s", e)
         return 2
 
-    (PROJE / "veri").mkdir(exist_ok=True)
-    with open(PROJE / "veri" / "bot.kilit", "w") as kilit:
+    (PROJECT / "data").mkdir(exist_ok=True)
+    with open(PROJECT / "data" / "bot.lock", "w") as lock:
         try:
-            fcntl.flock(kilit, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log.warning("Bot zaten çalışıyor, çıkılıyor.")
+            log.warning("The bot is already running, exiting.")
             return 0
 
-        kayit = Kayit(a.veritabani)
-        if args.durum:
-            durum_yazdir(a, kayit)
+        journal = Journal(s.database)
+        if args.status:
+            print_status(s, journal)
             return 0
-        if args.zirveyi_sifirla:
-            kayit.durum_yaz("zirve_sifirlama", int(time.time() * 1000))
-            log.info("Sermaye zirvesi sıfırlandı; düşüş bundan sonrasına göre ölçülecek.")
+        if args.reset_peak:
+            journal.set_state("peak_reset", int(time.time() * 1000))
+            log.info("Equity peak reset; drawdown is measured from now on.")
             return 0
 
-        from kripto.veri import BinanceVeri
+        from btclab.data import BinanceData
 
-        if a.mod == "gercek":
-            log.warning("GERÇEK PARA MODU AÇIK")
-        onceki = kayit.durum_oku("strateji")
-        if onceki and onceki != a.strateji and kayit.pozisyon() is not None:
-            log.warning("Strateji %s → %s değişti ama açık pozisyon var; yeni strateji bu pozisyonu "
-                        "devralıyor. Temiz bir deneme için önce --hepsini-kapat kullan.", onceki, a.strateji)
-        kayit.durum_yaz("strateji", a.strateji)
+        if s.mode == "live":
+            log.warning("LIVE MONEY MODE IS ON")
+        previous = journal.get_state("strategy")
+        if previous and previous != s.strategy and journal.position() is not None:
+            log.warning("Strategy changed %s -> %s while a position is open; the new strategy takes over "
+                        "this position. For a clean trial use --close-all first.", previous, s.strategy)
+        journal.set_state("strategy", s.strategy)
         try:
-            veri = BinanceVeri(a.sembol, a.zaman_araligi)  # sinyaller her zaman gerçek piyasa verisinden
-            if a.mod == "sanal":
-                borsa = SanalBorsa(a, veri)
+            data = BinanceData(s.symbol, s.timeframe)  # signals always come from real market data
+            if s.mode == "paper":
+                exchange = PaperExchange(s, data)
             else:
-                from kripto.borsa import BinanceBorsa
-                borsa = BinanceBorsa(a)
-            Bot(a, veri, borsa, kayit, RiskBekcisi(a, kayit)).calistir(args.hepsini_kapat)
+                from btclab.exchange import BinanceExchange
+                exchange = BinanceExchange(s)
+            Bot(s, data, exchange, journal, RiskGuard(s, journal)).run(args.close_all)
         except Exception:  # noqa: BLE001
-            log.exception("Çalıştırma başarısız")
+            log.exception("Run failed")
             return 1
     return 0
 

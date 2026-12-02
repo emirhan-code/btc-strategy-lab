@@ -1,63 +1,65 @@
-# Kripto bot ayarları.
-# Strateji ya da risk ayarını değiştirdikten sonra laboratuvarı tekrar çalıştır.
+# Bot settings.
+# After changing a strategy or risk setting, run the lab again.
 
-[genel]
-# "sanal"   : Gerçek Binance fiyatlarıyla, tamamen bilgisayarında hayali işlem. Anahtar gerekmez.
-# "demo"    : Binance Demo Mode. Sahte bakiye, gerçeğe yakın fiyatlar, canlıyla aynı kurallar.
-#             Deneme için önerilen ortam. Anahtar: demo.binance.com
-# "testnet" : Binance test ağı. Fiyatları gerçek piyasadan bağımsız; sadece emir akışını sınamak için.
-# "gercek"  : GERÇEK PARA. Ayrıca gercek_para_onayi = true olmalı.
-mod = "sanal"
-# Hangi strateji çalışsın (ayrıntılar README'de):
-#   "aday0"  : mevcut bot, 4s EMA20/50 + 2.5×ATR iz süren stop
-#   "aday1a" : aday0 + günlük SMA(50) rejim filtresi     "aday1b": aday0 + günlük EMA(150) filtresi
-#   "aday2a" : haftalık 28 günlük momentum, stop yok     "aday2b": aynısı + 3×günlük ATR felaket stop'u
-#   "aday3"  : 9 uzunluklu kırılım topluluğu + %25 oynaklık hedefi
-# Seçmeden önce laboratuvarı çalıştır:  .venv/bin/python laboratuvar.py
-strateji = "aday0"
-sembol = "BTC/USDT"
-zaman_araligi = "4h"
-gercek_para_onayi = false
+[general]
+# "paper"   : Real Binance prices, simulated trades entirely on your computer. No keys needed.
+# "demo"    : Binance Demo Mode. Fake balance, near-real prices, same rules as live.
+#             Recommended for the trial. Keys: demo.binance.com
+# "testnet" : Binance testnet. Prices are independent of the real market; only for testing the order flow.
+# "live"    : REAL MONEY. Also requires live_money_confirmed = true.
+mode = "paper"
+# Which strategy runs (details in the README):
+#   "ema_trend"         : 4h EMA20/50 + 2.5×ATR trailing stop (the original bot)
+#   "ema_trend_sma50"   : ema_trend + daily SMA(50) regime filter
+#   "ema_trend_ema150"  : ema_trend + daily EMA(150) regime filter
+#   "momentum_28d"      : weekly 28-day momentum, no stop
+#   "momentum_28d_stop" : same + 3×daily-ATR catastrophe stop
+#   "breakout_ensemble" : ensemble of 9 breakout lengths + 25% volatility target
+# Run the lab before choosing:  .venv/bin/python lab.py
+strategy = "ema_trend"
+symbol = "BTC/USDT"
+timeframe = "4h"
+live_money_confirmed = false
 
-[strateji]
-# Hızlı EMA yavaş EMA'nın üstündeyse "yükseliş trendi" var sayılır.
-hizli_ema = 20
-yavas_ema = 50
-atr_periyot = 14
-# Stop mesafesi = atr_carpani × ATR (ATR: son mumların ortalama oynaklığı)
-atr_carpani = 2.5
-# Aday 3'te pozisyon kademeleri: 3 → {0, 1/3, 2/3, 1}, 2 → {0, 1/2, 1}. 25 USD civarında 2 kullan.
-aday3_kademe = 3
+[strategy]
+# An uptrend means the fast EMA is above the slow EMA.
+fast_ema = 20
+slow_ema = 50
+atr_period = 14
+# Stop distance = atr_multiplier × ATR (ATR: average volatility of recent candles)
+atr_multiplier = 2.5
+# Position levels for breakout_ensemble: 3 -> {0, 1/3, 2/3, 1}, 2 -> {0, 1/2, 1}. Use 2 around 25 USD.
+breakout_levels = 3
 
 [risk]
-# Botun kullanabileceği USDT. Hesaptaki toplam bakiye değil, bota ayrılan kısım.
-# Deneme planı: 25-50 USD. Laboratuvar ve deneme aynı tutarla yapılmalı.
-baslangic_sermaye = 50.0
-# Stop çalışırsa sermayenin en fazla bu kadarı kaybedilir (0.01 = %1).
-risk_orani = 0.01
-# Kâr/zarar sonrası hangi sermayeyle devam edilsin:
-#   "bilesik": güncel sermayeyle (kâr edince işlemler büyür, zarar edince küçülür)
-#   "sabit"  : en fazla baslangic_sermaye kadarıyla (kâr kenarda bekler, işlemlere katılmaz)
-sermaye_modu = "bilesik"
-# Tek pozisyon sermayenin en fazla bu kadarı olabilir. Kaldıraç yok.
-max_pozisyon_orani = 0.95
-# Gün içinde (UTC) bu kadar kayıpta o gün yeni işlem açılmaz.
-gunluk_zarar_limiti = 0.03
-# Sermaye zirvesinden bu kadar düşünce yeni işlem açılmaz (sen bakıp karar verene kadar).
-# aday2/aday3'ün normal düşüşleri daha büyük olabilir: laboratuvarın gösterdiği düşüşe göre ayarla.
-max_dusus_limiti = 0.15
+# USDT the bot may use. Not the whole account balance, only the part given to the bot.
+# Trial plan: 25-50 USD. Run the lab and the trial with the same amount.
+starting_capital = 50.0
+# If the stop is hit, at most this share of capital is lost (0.01 = 1%).
+risk_per_trade = 0.01
+# Which capital to continue with after profit/loss:
+#   "compound": current capital (positions grow after profits, shrink after losses)
+#   "fixed"   : at most starting_capital (profits wait on the side and are not traded)
+capital_mode = "compound"
+# A single position can be at most this share of capital. No leverage.
+max_position_fraction = 0.95
+# After this much loss in a (UTC) day, no new trades that day.
+daily_loss_limit = 0.03
+# After falling this much from the capital peak, no new trades (until you review and decide).
+# momentum/breakout strategies can have larger normal drawdowns: set this from the lab's results.
+max_drawdown_limit = 0.15
 
-[maliyet]
-# Binance standart spot komisyonu %0.1
-komisyon = 0.001
-# Tahmini fiyat kayması (piyasa emrinde beklenen ile gerçekleşen fark)
-kayma = 0.0005
-# Borsadaki stop tetiklenince satış limit fiyatı stop'un bu kadar altına konur.
-stop_limit_payi = 0.005
+[costs]
+# Binance standard spot fee: 0.1%
+fee_rate = 0.001
+# Estimated slippage (difference between expected and filled price on market orders)
+slippage = 0.0005
+# When the exchange stop triggers, the sell limit price is placed this far below the stop.
+stop_limit_buffer = 0.005
 
-[borsa_kurallari]
-# Sanal mod ve geçmiş test için. Demo/testnet/gerçek modda bu değerler borsadan okunur.
-# En küçük miktar adımı (Binance BTC/USDT: 0.00001 BTC)
-miktar_adimi = 0.00001
-# En küçük işlem tutarı, karşıt para cinsinden (Binance BTC/USDT: 5 USDT)
-asgari_tutar = 5.0
+[exchange_rules]
+# For paper mode and backtests. In demo/testnet/live mode these are read from the exchange.
+# Smallest amount step (Binance BTC/USDT: 0.00001 BTC)
+amount_step = 0.00001
+# Smallest order value, in quote currency (Binance BTC/USDT: 5 USDT)
+min_notional = 5.0
